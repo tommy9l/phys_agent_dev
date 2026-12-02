@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -94,12 +95,18 @@ def _load(root_file: str, columns=None):
 
 def _load_for(root_file: str, *exprs: str):
     """Read only the branches named in the given expressions/variables
-    (keeps 300-branch official ntuples fast and small in memory)."""
+    (keeps 300-branch official ntuples fast and small in memory).
+
+    Names of the form mva_<model> are not branches: they are the score of
+    a classifier trained with train_mva, computed on the fly from its input
+    branches, so every tool can cut on, scan, plot or count it."""
     have = set(_branches(root_file))
     names = set()
     for e in exprs:
         if e:
             names.update(_IDENT_RE.findall(e))
+    mva = sorted(n for n in names if n.startswith(MVA_PREFIX) and n not in have)
+    names -= set(mva)
     cols = sorted(names & have)
     missing = sorted(n for n in names & set(_known_free_symbols(exprs)) if n not in have)
     if missing:
@@ -107,7 +114,71 @@ def _load_for(root_file: str, *exprs: str):
                        f"call inspect_ntuple to list the available ones")
     if not cols:  # e.g. selection "1 == 1": keep one column for the length
         cols = [_branches(root_file)[0]]
-    return _load(root_file, cols)
+    out = _load(root_file, cols)
+    for n in mva:
+        out[n] = _mva_score(root_file, n[len(MVA_PREFIX):])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Multivariate selection: XGBoost classifier tuned with Optuna (train_mva).
+# The trained model lives in data/mva/<name>.json (+ <name>.meta.json); its
+# score is available to every tool as the pseudo-branch mva_<name>.
+# ---------------------------------------------------------------------------
+
+MVA_PREFIX = "mva_"
+_MVA_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+# never train on the fit/box variables, truth information or candidate ranks
+_MVA_FORBIDDEN = re.compile(
+    r"^(Mbc|deltaE|isSignal\w*|mc\w*|genMother\w*|genParticle\w*|true\w*|"
+    r"\w*_mc\w*|\w*isSignal\w*|__\w+__|\w*_rank)$")
+_MVA_CACHE: dict = {}
+
+
+def _mva_dir() -> Path:
+    return DATA_DIR / "mva"
+
+
+def _mva_meta(name: str) -> dict:
+    import json
+    if not _MVA_NAME_RE.match(name):
+        raise ValueError(f"invalid MVA name {name!r}")
+    meta = _mva_dir() / f"{name}.meta.json"
+    if not meta.is_file():
+        raise KeyError(f"no trained classifier {name!r} (mva_{name}): "
+                       f"run train_mva with output_name={name!r} first")
+    return json.loads(meta.read_text())
+
+
+def _mva_score(root_file: str, name: str) -> np.ndarray:
+    """Classifier output (0 = background-like, 1 = signal-like) for every
+    row of root_file, cached per file and model version."""
+    import xgboost as xgb
+    meta = _mva_meta(name)
+    model = _mva_dir() / f"{name}.json"
+    key = (str(_data_path(root_file)), name, model.stat().st_mtime_ns)
+    if key not in _MVA_CACHE:
+        feats = meta["features"]
+        t = _load_for(root_file, *feats)
+        X = np.column_stack([np.asarray(t[f], dtype=float) for f in feats])
+        booster = xgb.Booster()
+        booster.load_model(str(model))
+        _MVA_CACHE[key] = booster.predict(xgb.DMatrix(X, feature_names=feats))
+    return _MVA_CACHE[key]
+
+
+def _weighted_auc(y: np.ndarray, s: np.ndarray, w: np.ndarray) -> float:
+    """Area under the weighted ROC curve (probability that a random signal
+    candidate scores above a random background candidate)."""
+    o = np.argsort(-s, kind="mergesort")
+    y, w = y[o], w[o]
+    tp = np.cumsum(w * (y == 1))
+    fp = np.cumsum(w * (y == 0))
+    if tp[-1] <= 0 or fp[-1] <= 0:
+        return float("nan")
+    tpr = np.r_[0.0, tp / tp[-1]]
+    fpr = np.r_[0.0, fp / fp[-1]]
+    return float(np.sum(np.diff(fpr) * (tpr[1:] + tpr[:-1]) / 2))
 
 
 def _known_free_symbols(exprs):
@@ -676,6 +747,295 @@ def _asimov_sigma_mu(S, B, unc) -> float:
     data = np.concatenate([S + B, model.config.auxdata])
     r = np.asarray(pyhf.infer.mle.fit(data, model, return_uncertainties=True))
     return float(r[model.config.poi_index][1])
+
+
+def _split_hash(key: np.ndarray) -> np.ndarray:
+    """A deterministic pseudo-random integer per event, used to put every
+    candidate of one event in the same train/test half and CV fold."""
+    k = key.astype(np.uint64)
+    return ((k * np.uint64(2654435761)) % np.uint64(2**32)) >> np.uint64(5)
+
+
+@beta_tool
+def train_mva(output_name: str, features: list[str],
+              signal_files: list[str], background_files: list[str],
+              signal_weights: list[float] | None = None,
+              background_weights: list[float] | None = None,
+              base_selection: str = "1 == 1",
+              signal_selection: str = "isSignal == 1",
+              best_by: str = "", n_trials: int = 40,
+              timeout_s: int = 600, seed: int = 1) -> str:
+    """Train a gradient-boosted decision tree (XGBoost) that separates
+    signal from background, with its hyperparameters tuned by Optuna.
+    This is the framework's replacement for the BDT of a published
+    analysis: when a paper suppresses continuum or BB background with a
+    BDT/MVA, train one here on the published input variables that exist in
+    the ntuples instead of skipping that step or replacing it by single
+    cuts on its inputs.
+
+    The score is then available to every other tool as the pseudo-branch
+    mva_<output_name> (0 = background-like, 1 = signal-like): choose the
+    working point with scan_cut (variable="mva_<output_name>"), draw it
+    with plot_stacked, count with query_ntuple, exactly as for any cut.
+
+    Method: candidates passing base_selection (signal files: also
+    signal_selection) are split per EVENT into a training half and a test
+    half. Optuna (TPE sampler, fixed seed) maximizes the weighted ROC AUC
+    of a 3-fold cross-validation on the training half; the final model is
+    trained on the whole training half and evaluated on the test half.
+    Signal and background are weighted with the luminosity weights (so the
+    background mix is physical) and the two classes are normalized to the
+    same total. The report gives the chosen hyperparameters, train/test
+    AUC and a Kolmogorov-Smirnov overtraining check, feature importances,
+    working points (signal efficiency vs background rejection on the test
+    half, with the raw background count behind each number), and the
+    correlation of the score with Mbc and deltaE in background (the fit
+    variables must not be sculpted). Plots: plots/<output_name>_mva.png.
+
+    Rules: never use Mbc, deltaE, truth variables (isSignal, mc*) or
+    candidate ranks as features (rejected). Train on the optimization
+    copies only and quote final yields on independent copies; the
+    systematic uncertainty of the MVA selection is the published one,
+    marked as a placeholder (apply_systematics).
+
+    Args:
+        output_name: model name (letters, digits, underscore); the score
+            becomes mva_<output_name>, the model data/mva/<output_name>.json.
+        features: input branch names, e.g. the published BDT inputs that
+            exist in the ntuples ("foxWolframR2", "thrust", ...).
+        signal_files: ntuple files under data/ with the signal sample.
+        background_files: ntuple files under data/ with the backgrounds the
+            MVA targets (e.g. continuum and generic BB).
+        signal_weights: per-file luminosity weights of signal_files.
+        background_weights: per-file luminosity weights of background_files.
+        base_selection: numpy boolean expression applied to every file
+            first (e.g. the preselection plus the PID and K* cuts).
+        signal_selection: extra selection for signal files only, by default
+            the truth match "isSignal == 1".
+        best_by: optional expression (e.g. "abs(deltaE)"): train on one
+            candidate per event, the lowest, among those passing the
+            selection.
+        n_trials: number of Optuna trials (each = one 3-fold CV).
+        timeout_s: stop the search after this many seconds.
+        seed: random seed (Optuna sampler and XGBoost).
+    """
+    import json
+    import optuna
+    import xgboost as xgb
+    from scipy.stats import ks_2samp
+
+    if not _MVA_NAME_RE.match(output_name):
+        return "error: output_name may contain only letters, digits and _"
+    if not features:
+        return "error: give at least one feature"
+    bad = [f for f in features if _MVA_FORBIDDEN.match(f)]
+    if bad:
+        return (f"error: {bad} must not be MVA inputs (fit variables, truth "
+                f"information or candidate ranks)")
+    sw = list(signal_weights or [1.0] * len(signal_files))
+    bw = list(background_weights or [1.0] * len(background_files))
+    if len(sw) != len(signal_files) or len(bw) != len(background_files):
+        return "error: weights must match the file lists"
+
+    rows = {"X": [], "y": [], "w": [], "h": [], "mbc": [], "de": []}
+    raw = {}
+    for files, weights, label in ((signal_files, sw, 1), (background_files, bw, 0)):
+        for rf, wt in zip(files, weights):
+            names = set(_branches(rf))
+            extra = [v for v in ("Mbc", "deltaE") if v in names]
+            sel = base_selection
+            if label == 1 and signal_selection.strip():
+                sel = f"({base_selection}) & ({signal_selection})"
+            t = _load_for(rf, sel, best_by or "", *features, *extra)
+            key = _event_key(t, rf)
+            m = _best_per_event(t, _apply_cut(t, sel), best_by, key)
+            n = int(m.sum())
+            raw[rf] = n
+            if n == 0:
+                continue
+            rows["X"].append(np.column_stack(
+                [np.asarray(t[f], dtype=float)[m] for f in features]))
+            rows["y"].append(np.full(n, label))
+            rows["w"].append(np.full(n, float(wt)))
+            k = key[m] if key is not None else np.flatnonzero(m)
+            # offset by the file so events of different files never collide
+            rows["h"].append(_split_hash(k + np.int64(zlib.crc32(rf.encode()) % 10**6) * 10**12))
+            for col, v in (("mbc", "Mbc"), ("de", "deltaE")):
+                rows[col].append(np.asarray(t[v], float)[m] if v in t
+                                 else np.full(n, np.nan))
+    if not rows["X"]:
+        return "error: no candidate passes the selection in any file"
+    X = np.vstack(rows["X"])
+    y = np.concatenate(rows["y"])
+    w = np.concatenate(rows["w"])
+    h = np.concatenate(rows["h"])
+    mbc = np.concatenate(rows["mbc"])
+    de = np.concatenate(rows["de"])
+    n_sig, n_bkg = int((y == 1).sum()), int((y == 0).sum())
+    if n_sig < 50 or n_bkg < 50:
+        return (f"error: too few candidates to train (signal {n_sig}, "
+                f"background {n_bkg} raw); loosen base_selection or add MC")
+
+    test = (h % np.uint64(2)) == 1
+    fold = ((h >> np.uint64(1)) % np.uint64(3)).astype(int)
+    # class balance: both classes carry the same total weight
+    wt = w.copy()
+    for part in (test, ~test):
+        for lab in (0, 1):
+            sel = part & (y == lab)
+            if wt[sel].sum() > 0:
+                wt[sel] *= 1.0 / wt[sel].sum()
+    wt *= len(y) / wt.sum()
+
+    base_params = {"objective": "binary:logistic", "eval_metric": "auc",
+                   "tree_method": "hist", "seed": seed, "nthread": 4}
+
+    def params_of(trial):
+        return {**base_params,
+                "max_depth": trial.suggest_int("max_depth", 2, 6),
+                "eta": trial.suggest_float("eta", 0.01, 0.3, log=True),
+                "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+                "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
+                "min_child_weight": trial.suggest_float("min_child_weight", 0.5, 20, log=True),
+                "lambda": trial.suggest_float("lambda", 1e-3, 10, log=True),
+                "alpha": trial.suggest_float("alpha", 1e-3, 1, log=True)}
+
+    tr = ~test
+    best_rounds = {}
+
+    def objective(trial):
+        p = params_of(trial)
+        aucs, rounds = [], []
+        for k in range(3):
+            fit = tr & (fold != k)
+            val = tr & (fold == k)
+            dfit = xgb.DMatrix(X[fit], label=y[fit], weight=wt[fit], feature_names=features)
+            dval = xgb.DMatrix(X[val], label=y[val], weight=wt[val], feature_names=features)
+            b = xgb.train(p, dfit, num_boost_round=1000, evals=[(dval, "val")],
+                          early_stopping_rounds=30, verbose_eval=False)
+            rounds.append(b.best_iteration + 1)
+            aucs.append(_weighted_auc(y[val], b.predict(
+                dval, iteration_range=(0, b.best_iteration + 1)), wt[val]))
+        best_rounds[trial.number] = int(np.median(rounds))
+        return float(np.mean(aucs))
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(direction="maximize",
+                                sampler=optuna.samplers.TPESampler(seed=seed))
+    study.optimize(objective, n_trials=n_trials, timeout=timeout_s)
+    best = study.best_trial
+    params = {**base_params, **{k: v for k, v in best.params.items()}}
+    n_rounds = best_rounds[best.number]
+    dtrain = xgb.DMatrix(X[tr], label=y[tr], weight=wt[tr], feature_names=features)
+    booster = xgb.train(params, dtrain, num_boost_round=n_rounds)
+    s = booster.predict(xgb.DMatrix(X, feature_names=features))
+
+    auc_tr = _weighted_auc(y[tr], s[tr], wt[tr])
+    auc_te = _weighted_auc(y[test], s[test], wt[test])
+    ks_sig = ks_2samp(s[tr & (y == 1)], s[test & (y == 1)]).pvalue
+    ks_bkg = ks_2samp(s[tr & (y == 0)], s[test & (y == 0)]).pvalue
+
+    # working points on the test half (physical weights)
+    st, yt, wtest = s[test], y[test], w[test]
+    sig_s, sig_w = st[yt == 1], wtest[yt == 1]
+    bkg_s, bkg_w = st[yt == 0], wtest[yt == 0]
+    o = np.argsort(-sig_s)
+    cum = np.cumsum(sig_w[o]) / sig_w.sum()
+    wp_lines = ["target sig. eff | score cut | bkg. rejection | raw bkg left (test half)",
+                "---|---|---|---"]
+    for eff in (0.95, 0.90, 0.80, 0.70, 0.60, 0.50):
+        thr = float(sig_s[o][min(np.searchsorted(cum, eff), len(o) - 1)])
+        keep = bkg_s >= thr
+        rej = 1 - bkg_w[keep].sum() / bkg_w.sum()
+        wp_lines.append(f"{eff:.0%} | {thr:.4f} | {rej:.2%} | {int(keep.sum())}")
+    ob = np.sort(bkg_s)
+    cb = np.cumsum(bkg_w[np.argsort(bkg_s)]) / bkg_w.sum()
+    thr98 = float(ob[min(np.searchsorted(cb, 0.98), len(ob) - 1)])
+    eff98 = sig_w[sig_s > thr98].sum() / sig_w.sum()
+
+    gain = booster.get_score(importance_type="gain")
+    tot = sum(gain.values()) or 1.0
+    imp = sorted(((gain.get(f, 0.0) / tot, f) for f in features), reverse=True)
+
+    corr = []
+    bk = y == 0
+    for lab, v in (("Mbc", mbc), ("deltaE", de)):
+        ok = bk & np.isfinite(v)
+        if ok.sum() > 10 and np.std(v[ok]) > 0:
+            corr.append(f"{lab}: r = {np.corrcoef(s[ok], v[ok])[0, 1]:+.3f}")
+
+    # plots: overtraining check and ROC
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    PLOT_DIR.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4.2))
+    bins = np.linspace(0, 1, 41)
+    for lab, col, name in ((1, "#024731", "signal"), (0, "#64748B", "background")):
+        ax[0].hist(s[tr & (y == lab)], bins, weights=wt[tr & (y == lab)], density=True,
+                   histtype="stepfilled", alpha=0.3, color=col, label=f"{name} (train)")
+        hv, _ = np.histogram(s[test & (y == lab)], bins, weights=wt[test & (y == lab)],
+                             density=True)
+        ax[0].plot(0.5 * (bins[1:] + bins[:-1]), hv, "o", ms=3, color=col,
+                   label=f"{name} (test)")
+    ax[0].set_yscale("log")
+    ax[0].set_xlabel(f"mva_{output_name}")
+    ax[0].set_ylabel("normalized")
+    ax[0].set_title(f"KS p-value: signal {ks_sig:.2f}, background {ks_bkg:.2f}",
+                    fontsize=10)
+    ax[0].legend(fontsize=8)
+    cs = np.cumsum(sig_w[o]) / sig_w.sum()
+    bkg_above = np.array([bkg_w[bkg_s >= x].sum() for x in sig_s[o][::max(1, len(o) // 400)]])
+    ax[1].plot(cs[::max(1, len(o) // 400)], 1 - bkg_above / bkg_w.sum(),
+               color="#2C3E50", lw=2, label=f"test half, AUC = {auc_te:.3f}")
+    ax[1].set_xlabel("signal efficiency")
+    ax[1].set_ylabel("background rejection")
+    ax[1].set_xlim(0, 1.01)
+    ax[1].set_ylim(0, 1.01)
+    ax[1].legend(fontsize=8, loc="lower left")
+    fig.tight_layout()
+    plot = PLOT_DIR / f"{output_name}_mva.png"
+    fig.savefig(plot, dpi=150)
+    plt.close(fig)
+
+    out_dir = _mva_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    booster.save_model(str(out_dir / f"{output_name}.json"))
+    meta = {"features": list(features), "base_selection": base_selection,
+            "signal_selection": signal_selection, "best_by": best_by,
+            "signal_files": dict(zip(signal_files, sw)),
+            "background_files": dict(zip(background_files, bw)),
+            "params": params, "n_rounds": n_rounds,
+            "n_trials_run": len(study.trials), "cv_auc": float(best.value),
+            "auc_train": float(auc_tr), "auc_test": float(auc_te),
+            "ks_p_signal": float(ks_sig), "ks_p_background": float(ks_bkg)}
+    (out_dir / f"{output_name}.meta.json").write_text(json.dumps(meta, indent=1))
+    for k in [k for k in _MVA_CACHE if k[1] == output_name]:
+        del _MVA_CACHE[k]
+
+    lines = [f"trained mva_{output_name}: XGBoost, {len(features)} features, "
+             f"{n_sig} signal / {n_bkg} background raw candidates "
+             f"(test half: {int((test & (y == 1)).sum())} / {int((test & (y == 0)).sum())})",
+             f"raw candidates per file: " + ", ".join(f"{k}: {v}" for k, v in raw.items()),
+             f"Optuna: {len(study.trials)} trials, best 3-fold CV AUC {best.value:.4f}; "
+             f"hyperparameters: " + ", ".join(f"{k}={v:.3g}" if isinstance(v, float)
+                                              else f"{k}={v}" for k, v in best.params.items())
+             + f", rounds={n_rounds}",
+             f"AUC train {auc_tr:.4f}, test {auc_te:.4f}; KS overtraining p-values: "
+             f"signal {ks_sig:.3f}, background {ks_bkg:.3f}"
+             + (" (p < 0.05: possible overtraining, simplify or add MC)"
+                if min(ks_sig, ks_bkg) < 0.05 else ""),
+             f"signal efficiency at 98% background rejection: {eff98:.1%}",
+             "feature importance (gain): " + ", ".join(f"{f} {v:.1%}" for v, f in imp),
+             "score correlation with the fit variables in background: "
+             + ("; ".join(corr) if corr else "Mbc/deltaE not in the ntuples"),
+             "", *wp_lines, "",
+             f"model: {(out_dir / f'{output_name}.json').relative_to(REPO) if REPO in out_dir.parents else out_dir}; "
+             f"plot: {plot.relative_to(REPO) if REPO in plot.parents else plot}",
+             f"Use mva_{output_name} as a variable in scan_cut / plot_stacked / "
+             f"query_ntuple selections to choose and show the working point. "
+             f"Raw background counts below ~10 make a rejection number unreliable."]
+    return "\n".join(lines)
 
 
 @beta_tool
@@ -2014,5 +2374,5 @@ ANALYSIS_TOOLS = [read_references, read_paper, view_figure, read_recipe,
                   read_selection, read_note_template, list_samples,
                   inspect_ntuple, list_branches, list_decay_modes, generate_mc,
                   generate_continuum, make_ntuple, query_ntuple,
-                  plot_variable, plot_stacked, scan_cut, fit_templates,
+                  plot_variable, plot_stacked, scan_cut, train_mva, fit_templates,
                   apply_systematics, read_note, save_note, save_note_latex]
