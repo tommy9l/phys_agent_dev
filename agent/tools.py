@@ -322,17 +322,22 @@ def list_branches(root_file: str, pattern: str = "") -> str:
 
 
 def _event_key(t: dict, root_file: str):
-    """A per-row event identifier (run*1e7 + event when both exist)."""
+    """A per-row event identifier, unique within the file: built from
+    (production, experiment, run, event) where those branches exist, so
+    merged official MC (many experiments and runs, run numbers repeating
+    across experiments) never mixes candidates of different events."""
     names = _branches(root_file)
     ev = "__event__" if "__event__" in names else ("event" if "event" in names else None)
     if ev is None:
         return None
-    if ev not in t:
-        t.update(_load(root_file, [ev] + (["__run__"] if "__run__" in names else [])))
-    key = t[ev].astype(np.int64)
-    if "__run__" in t:
-        key = key + t["__run__"].astype(np.int64) * 10**7
-    return key
+    cols = [c for c in ("__production__", "__experiment__", "__run__") if c in names] + [ev]
+    need = [c for c in cols if c not in t]
+    if need:
+        t.update(_load(root_file, need))
+    if len(cols) == 1:
+        return t[ev].astype(np.int64)
+    ids = np.column_stack([np.asarray(t[c]).astype(np.int64) for c in cols])
+    return np.unique(ids, axis=0, return_inverse=True)[1].reshape(-1).astype(np.int64)
 
 
 def _best_per_event(t: dict, mask: np.ndarray, best_by: str, key) -> np.ndarray:
@@ -763,6 +768,7 @@ def train_mva(output_name: str, features: list[str],
               background_weights: list[float] | None = None,
               base_selection: str = "1 == 1",
               signal_selection: str = "isSignal == 1",
+              background_selection: str = "",
               best_by: str = "", n_trials: int = 40,
               timeout_s: int = 600, seed: int = 1) -> str:
     """Train a gradient-boosted decision tree (XGBoost) that separates
@@ -812,6 +818,8 @@ def train_mva(output_name: str, features: list[str],
             first (e.g. the preselection plus the PID and K* cuts).
         signal_selection: extra selection for signal files only, by default
             the truth match "isSignal == 1".
+        background_selection: extra selection for background files only,
+            e.g. "isSignal != 1" to drop real signal decays from generic MC.
         best_by: optional expression (e.g. "abs(deltaE)"): train on one
             candidate per event, the lowest, among those passing the
             selection.
@@ -844,8 +852,9 @@ def train_mva(output_name: str, features: list[str],
             names = set(_branches(rf))
             extra = [v for v in ("Mbc", "deltaE") if v in names]
             sel = base_selection
-            if label == 1 and signal_selection.strip():
-                sel = f"({base_selection}) & ({signal_selection})"
+            extra_sel = signal_selection if label == 1 else background_selection
+            if extra_sel.strip():
+                sel = f"({base_selection}) & ({extra_sel})"
             t = _load_for(rf, sel, best_by or "", *features, *extra)
             key = _event_key(t, rf)
             m = _best_per_event(t, _apply_cut(t, sel), best_by, key)
@@ -1002,7 +1011,8 @@ def train_mva(output_name: str, features: list[str],
     out_dir.mkdir(parents=True, exist_ok=True)
     booster.save_model(str(out_dir / f"{output_name}.json"))
     meta = {"features": list(features), "base_selection": base_selection,
-            "signal_selection": signal_selection, "best_by": best_by,
+            "signal_selection": signal_selection,
+            "background_selection": background_selection, "best_by": best_by,
             "signal_files": dict(zip(signal_files, sw)),
             "background_files": dict(zip(background_files, bw)),
             "params": params, "n_rounds": n_rounds,

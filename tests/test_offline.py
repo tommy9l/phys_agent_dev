@@ -475,3 +475,23 @@ def test_train_mva_and_score_pseudo_branch():
             assert missing and "train_mva" in missing
         finally:
             tools.DATA_DIR, tools.PLOT_DIR = old_data, old_plot
+
+
+def test_event_key_separates_experiments():
+    """Merged official MC repeats (run, event) across experiments: the
+    event key must still separate them for best-candidate selection."""
+    import uproot
+    with tempfile.TemporaryDirectory() as d:
+        old = tools.DATA_DIR
+        tools.DATA_DIR = Path(d)
+        try:
+            with uproot.recreate(Path(d) / "m.root") as f:
+                f["ntuple"] = {"__experiment__": np.array([12, 12, 14, 14]),
+                               "__run__": np.array([100, 100, 100, 100]),
+                               "__event__": np.array([7, 7, 7, 7]),
+                               "deltaE": np.array([0.01, 0.02, 0.03, 0.04])}
+            out = _call(tools.query_ntuple, root_file="m.root",
+                        best_by="abs(deltaE)")
+            assert "pass: 2" in out, out   # one candidate per experiment
+        finally:
+            tools.DATA_DIR = old
