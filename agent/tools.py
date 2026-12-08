@@ -56,26 +56,35 @@ def _data_path(root_file: str) -> Path:
     return path
 
 
-_TREE_CACHE: dict = {}
+_TREE_CACHE: dict = {}   # insertion-ordered: the oldest entries are closed first
 _TREE_NAME: dict = {}
+_TREE_CACHE_MAX = 64     # open files kept; official MC comes in thousands of files
 
 
 def _tree(root_file: str):
     """The analysis TTree of a file: 'events' (this framework's producers),
-    else 'ntuple' (basf2), else the only / first TTree in the file."""
+    else 'ntuple' (basf2), else the only / first TTree in the file.
+
+    Files are opened without uproot's per-file array cache (100 MB each by
+    default, which exhausts memory over hundreds of files) and at most
+    _TREE_CACHE_MAX stay open."""
     import uproot
     path = _data_path(root_file)
     key = str(path)
-    if key not in _TREE_CACHE:
-        f = uproot.open(path)
-        trees = [k.split(";")[0] for k, cls in f.classnames().items()
-                 if cls in ("TTree", "ROOT::RNTuple")]
-        name = next((n for n in ("events", "ntuple") if n in trees),
-                    trees[0] if trees else None)
-        if name is None:
-            raise ValueError(f"{root_file}: no TTree found")
-        _TREE_CACHE[key] = f[name]
-        _TREE_NAME[key] = name
+    if key in _TREE_CACHE:
+        _TREE_CACHE[key] = _TREE_CACHE.pop(key)          # mark as recently used
+        return _TREE_CACHE[key]
+    f = uproot.open(str(path), array_cache=None)
+    trees = [k.split(";")[0] for k, cls in f.classnames().items()
+             if cls in ("TTree", "ROOT::RNTuple")]
+    name = next((n for n in ("events", "ntuple") if n in trees),
+                trees[0] if trees else None)
+    if name is None:
+        raise ValueError(f"{root_file}: no TTree found")
+    while len(_TREE_CACHE) >= _TREE_CACHE_MAX:
+        _TREE_CACHE.pop(next(iter(_TREE_CACHE)))   # freed when no longer referenced
+    _TREE_CACHE[key] = f[name]
+    _TREE_NAME[key] = name
     return _TREE_CACHE[key]
 
 
