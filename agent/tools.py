@@ -779,7 +779,9 @@ def train_mva(output_name: str, features: list[str],
               signal_selection: str = "isSignal == 1",
               background_selection: str = "",
               best_by: str = "", n_trials: int = 40,
-              timeout_s: int = 600, seed: int = 1) -> str:
+              timeout_s: int = 600, seed: int = 1,
+              max_depth_range: list[int] | None = None,
+              max_rounds: int = 1000, train_fraction: float = 1.0) -> str:
     """Train a gradient-boosted decision tree (XGBoost) that separates
     signal from background, with its hyperparameters tuned by Optuna.
     This is the framework's replacement for the BDT of a published
@@ -835,6 +837,12 @@ def train_mva(output_name: str, features: list[str],
         n_trials: number of Optuna trials (each = one 3-fold CV).
         timeout_s: stop the search after this many seconds.
         seed: random seed (Optuna sampler and XGBoost).
+        max_depth_range: [lo, hi] of the tree depth searched (default [2, 6]);
+            shallower trees overtrain less on small samples.
+        max_rounds: maximum boosting rounds per fit (early stopping after
+            30 rounds without improvement).
+        train_fraction: use only this fraction of the training-half events
+            (for studies of how much MC is needed); the test half is kept.
     """
     import json
     import optuna
@@ -845,6 +853,13 @@ def train_mva(output_name: str, features: list[str],
         return "error: output_name may contain only letters, digits and _"
     if not features:
         return "error: give at least one feature"
+    depth_lo, depth_hi = (max_depth_range or [2, 6])[:2]
+    if not 1 <= depth_lo <= depth_hi <= 12:
+        return "error: max_depth_range must be [lo, hi] with 1 <= lo <= hi <= 12"
+    if not 0 < train_fraction <= 1:
+        return "error: train_fraction must be in (0, 1]"
+    import time
+    t_start = time.time()
     bad = [f for f in features if _MVA_FORBIDDEN.match(f)]
     if bad:
         return (f"error: {bad} must not be MVA inputs (fit variables, truth "
@@ -895,6 +910,9 @@ def train_mva(output_name: str, features: list[str],
                 f"background {n_bkg} raw); loosen base_selection or add MC")
 
     test = (h % np.uint64(2)) == 1
+    if train_fraction < 1:
+        keep = test | (((h >> np.uint64(3)) % np.uint64(1000)) < int(1000 * train_fraction))
+        X, y, w, h, mbc, de, test = X[keep], y[keep], w[keep], h[keep], mbc[keep], de[keep], test[keep]
     fold = ((h >> np.uint64(1)) % np.uint64(3)).astype(int)
     # class balance: both classes carry the same total weight
     wt = w.copy()
@@ -910,7 +928,7 @@ def train_mva(output_name: str, features: list[str],
 
     def params_of(trial):
         return {**base_params,
-                "max_depth": trial.suggest_int("max_depth", 2, 6),
+                "max_depth": trial.suggest_int("max_depth", depth_lo, depth_hi),
                 "eta": trial.suggest_float("eta", 0.01, 0.3, log=True),
                 "subsample": trial.suggest_float("subsample", 0.5, 1.0),
                 "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
@@ -929,7 +947,7 @@ def train_mva(output_name: str, features: list[str],
             val = tr & (fold == k)
             dfit = xgb.DMatrix(X[fit], label=y[fit], weight=wt[fit], feature_names=features)
             dval = xgb.DMatrix(X[val], label=y[val], weight=wt[val], feature_names=features)
-            b = xgb.train(p, dfit, num_boost_round=1000, evals=[(dval, "val")],
+            b = xgb.train(p, dfit, num_boost_round=max_rounds, evals=[(dval, "val")],
                           early_stopping_rounds=30, verbose_eval=False)
             rounds.append(b.best_iteration + 1)
             aucs.append(_weighted_auc(y[val], b.predict(
@@ -940,7 +958,9 @@ def train_mva(output_name: str, features: list[str],
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     study = optuna.create_study(direction="maximize",
                                 sampler=optuna.samplers.TPESampler(seed=seed))
+    t_search = time.time()
     study.optimize(objective, n_trials=n_trials, timeout=timeout_s)
+    t_search = time.time() - t_search
     best = study.best_trial
     params = {**base_params, **{k: v for k, v in best.params.items()}}
     n_rounds = best_rounds[best.number]
@@ -1026,6 +1046,17 @@ def train_mva(output_name: str, features: list[str],
             "background_files": dict(zip(background_files, bw)),
             "params": params, "n_rounds": n_rounds,
             "n_trials_run": len(study.trials), "cv_auc": float(best.value),
+            "max_depth_range": [depth_lo, depth_hi], "max_rounds": max_rounds,
+            "train_fraction": train_fraction,
+            "n_train": {"signal": int((~test & (y == 1)).sum()),
+                        "background": int((~test & (y == 0)).sum())},
+            "n_test": {"signal": int((test & (y == 1)).sum()),
+                       "background": int((test & (y == 0)).sum())},
+            "time_s": {"total": time.time() - t_start, "search": t_search},
+            "trials": [{"n": t.number, "auc": t.value,
+                        "s": t.duration.total_seconds() if t.duration else None,
+                        "rounds": best_rounds.get(t.number), "params": t.params}
+                       for t in study.trials if t.value is not None],
             "auc_train": float(auc_tr), "auc_test": float(auc_te),
             "ks_p_signal": float(ks_sig), "ks_p_background": float(ks_bkg)}
     (out_dir / f"{output_name}.meta.json").write_text(json.dumps(meta, indent=1))
@@ -1040,6 +1071,8 @@ def train_mva(output_name: str, features: list[str],
              f"hyperparameters: " + ", ".join(f"{k}={v:.3g}" if isinstance(v, float)
                                               else f"{k}={v}" for k, v in best.params.items())
              + f", rounds={n_rounds}",
+             f"time: {time.time() - t_start:.0f} s total, search {t_search:.0f} s "
+             f"({t_search / max(len(study.trials), 1):.1f} s per trial)",
              f"AUC train {auc_tr:.4f}, test {auc_te:.4f}; KS overtraining p-values: "
              f"signal {ks_sig:.3f}, background {ks_bkg:.3f}"
              + (" (p < 0.05: possible overtraining, simplify or add MC)"
