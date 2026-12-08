@@ -427,3 +427,71 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print(f"ok  {name}")
+
+
+def test_train_mva_and_score_pseudo_branch():
+    """train_mva trains, saves and reports; its score is usable as
+    mva_<name> in the other tools; forbidden inputs are rejected."""
+    import uproot
+    rng = np.random.default_rng(3)
+    with tempfile.TemporaryDirectory() as d:
+        old_data, old_plot = tools.DATA_DIR, tools.PLOT_DIR
+        tools.DATA_DIR, tools.PLOT_DIR = Path(d), Path(d) / "plots"
+        try:
+            for name, mu in (("sig", 0.25), ("bkg", 0.45)):
+                n = 3000
+                with uproot.recreate(Path(d) / f"{name}.root") as f:
+                    f["ntuple"] = {
+                        "foxWolframR2": rng.normal(mu, 0.1, n),
+                        "thrust": rng.normal(0.8 if name == "sig" else 0.9, 0.05, n),
+                        "Mbc": rng.uniform(5.2, 5.29, n),
+                        "deltaE": rng.uniform(-0.1, 0.1, n),
+                        "isSignal": np.full(n, 1.0 if name == "sig" else 0.0),
+                        "__event__": np.arange(n), "__run__": np.zeros(n)}
+            common = dict(output_name="t", signal_files=["sig.root"],
+                          background_files=["bkg.root"], n_trials=3,
+                          timeout_s=60)
+            bad = _call(tools.train_mva, features=["Mbc", "thrust"], **common)
+            assert bad.startswith("error") and "Mbc" in bad, bad
+            out = _call(tools.train_mva, features=["foxWolframR2", "thrust"],
+                        signal_weights=[0.1], background_weights=[10.0], **common)
+            assert "trained mva_t" in out and "AUC train" in out, out
+            assert "KS overtraining" in out and "98% background rejection" in out
+            assert (Path(d) / "mva" / "t.json").is_file()
+            assert (Path(d) / "plots" / "t_mva.png").is_file()
+            q = _call(tools.query_ntuple, root_file="sig.root",
+                      selection="mva_t > 0.5")
+            assert "pass:" in q, q
+            s = _call(tools.scan_cut, signal_file="sig.root",
+                      background_files=["bkg.root"], variable="mva_t",
+                      thresholds=[0.2, 0.8])
+            assert "mva_t > 0.8" in s, s
+            missing = None
+            try:
+                _call(tools.query_ntuple, root_file="sig.root",
+                      selection="mva_nope > 0.5")
+            except KeyError as e:
+                missing = str(e)
+            assert missing and "train_mva" in missing
+        finally:
+            tools.DATA_DIR, tools.PLOT_DIR = old_data, old_plot
+
+
+def test_event_key_separates_experiments():
+    """Merged official MC repeats (run, event) across experiments: the
+    event key must still separate them for best-candidate selection."""
+    import uproot
+    with tempfile.TemporaryDirectory() as d:
+        old = tools.DATA_DIR
+        tools.DATA_DIR = Path(d)
+        try:
+            with uproot.recreate(Path(d) / "m.root") as f:
+                f["ntuple"] = {"__experiment__": np.array([12, 12, 14, 14]),
+                               "__run__": np.array([100, 100, 100, 100]),
+                               "__event__": np.array([7, 7, 7, 7]),
+                               "deltaE": np.array([0.01, 0.02, 0.03, 0.04])}
+            out = _call(tools.query_ntuple, root_file="m.root",
+                        best_by="abs(deltaE)")
+            assert "pass: 2" in out, out   # one candidate per experiment
+        finally:
+            tools.DATA_DIR = old

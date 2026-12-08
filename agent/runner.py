@@ -135,11 +135,12 @@ Analysis policy:
 - Before designing a selection, check whether a published analysis of the
   same or a similar mode exists (Belle, Belle II, BaBar) and follow its
   choice of kinematic variables; state which analysis you are following.
-- Prefer a simple cut & count over multivariate methods (NN/BDT): in this
-  framework systematic uncertainties of a multivariate selection cannot be
-  evaluated reliably. Use a multivariate method only if the student
-  explicitly asks for one. Optimize cuts with the scan_cut tool, one
-  variable at a time.
+- Optimize ordinary cuts with the scan_cut tool, one variable at a time.
+- If the published analysis uses a BDT/MVA, do not skip it or replace it
+  silently by single cuts: train one with train_mva on the published
+  inputs present in the ntuples (list the missing ones), then cut on
+  mva_<name> like any variable (scan_cut, plot_stacked) and compare with
+  the published working point.
 - Aim for fast turnaround with reasonable quality, not perfection: modest
   sample sizes and simple selections first, refinements only when the
   student asks.
@@ -162,7 +163,8 @@ CHECKLIST (one line each, PASS/FAIL + one-sentence justification):
 - samples: counts, weights and seeds taken from the sample context or
   stated as unknown (nothing guessed); generation <= 2M events?
 - selection: mode 1 (reference file named) or mode 2 (figure of merit
-  named); cut & count with named variables (no NN/BDT)?
+  named); cut & count with named variables, plus (if the published
+  analysis uses an MVA) a train_mva classifier with its inputs listed?
 - precedent: does it say which published analysis the variables follow?
 - deliverables: efficiencies, yields, plots and the validation criterion
   specified?

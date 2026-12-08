@@ -19,9 +19,13 @@ Repository for an undergraduate B → D\*τν sensitivity study. The agent must 
 - When an existing published analysis of the same or a similar mode exists
   (Belle, Belle II, BaBar), follow its choice of kinematic variables and cite
   it in the plan.
-- Default to cut & count. Multivariate selections (NN/BDT) only when their
-  systematic uncertainties can be evaluated — in this framework they usually
-  cannot, so use them only on explicit request.
+- Default to cut & count. Where the published analysis uses a BDT/MVA,
+  reproduce that step with an XGBoost classifier from `train_mva`
+  (hyperparameters tuned with Optuna) on the published inputs available in
+  the ntuples, and cut on its score `mva_<name>` like any other variable
+  (working point from `scan_cut`). Do not skip the MVA step or replace it
+  silently by single cuts. Its systematic uncertainty is the published one,
+  marked as a placeholder.
 
 ## Physics conventions
 
