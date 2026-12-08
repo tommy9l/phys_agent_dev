@@ -778,7 +778,7 @@ def train_mva(output_name: str, features: list[str],
               base_selection: str = "1 == 1",
               signal_selection: str = "isSignal == 1",
               background_selection: str = "",
-              best_by: str = "", n_trials: int = 40,
+              best_by: str = "", n_trials: int = 30,
               timeout_s: int = 600, seed: int = 1,
               max_depth_range: list[int] | None = None,
               max_rounds: int = 1000, train_fraction: float = 1.0) -> str:
@@ -797,7 +797,8 @@ def train_mva(output_name: str, features: list[str],
 
     Method: candidates passing base_selection (signal files: also
     signal_selection) are split per EVENT into a training half and a test
-    half. Optuna (TPE sampler, fixed seed) maximizes the weighted ROC AUC
+    half. Optuna (TPE sampler, fixed seed, 30 trials, tree depth 2-4 by
+    default) maximizes the weighted ROC AUC
     of a 3-fold cross-validation on the training half; the final model is
     trained on the whole training half and evaluated on the test half.
     Signal and background are weighted with the luminosity weights (so the
@@ -834,11 +835,14 @@ def train_mva(output_name: str, features: list[str],
         best_by: optional expression (e.g. "abs(deltaE)"): train on one
             candidate per event, the lowest, among those passing the
             selection.
-        n_trials: number of Optuna trials (each = one 3-fold CV).
+        n_trials: number of Optuna trials (each = one 3-fold CV). A tuning
+            study on the K*ll grid MC converged within ~20 trials; 30 is
+            the default.
         timeout_s: stop the search after this many seconds.
         seed: random seed (Optuna sampler and XGBoost).
-        max_depth_range: [lo, hi] of the tree depth searched (default [2, 6]);
-            shallower trees overtrain less on small samples.
+        max_depth_range: [lo, hi] of the tree depth searched (default [2, 4]);
+            deeper trees gave the same test AUC but more overtraining. The
+            amount of training signal matters far more than the tuning.
         max_rounds: maximum boosting rounds per fit (early stopping after
             30 rounds without improvement).
         train_fraction: use only this fraction of the training-half events
@@ -853,7 +857,7 @@ def train_mva(output_name: str, features: list[str],
         return "error: output_name may contain only letters, digits and _"
     if not features:
         return "error: give at least one feature"
-    depth_lo, depth_hi = (max_depth_range or [2, 6])[:2]
+    depth_lo, depth_hi = (max_depth_range or [2, 4])[:2]
     if not 1 <= depth_lo <= depth_hi <= 12:
         return "error: max_depth_range must be [lo, hi] with 1 <= lo <= hi <= 12"
     if not 0 < train_fraction <= 1:
