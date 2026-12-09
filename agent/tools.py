@@ -620,7 +620,8 @@ def scan_cut(signal_file: str, background_files: list[str], variable: str,
              background_weights: list[float] | None = None,
              sigma_b: float = 0.0, punzi_a: float = 3.0,
              fit_variable: str = "", fit_range: list[float] | None = None,
-             n_bins: int = 20) -> str:
+             n_bins: int = 20, plot_name: str = "",
+             x_label: str = "") -> str:
     """Scan a one-dimensional cut and report S, B and a figure of merit at
     each threshold, so the best working point can be chosen (cut & count
     policy: optimize one variable at a time on top of a fixed base
@@ -659,6 +660,12 @@ def scan_cut(signal_file: str, background_files: list[str], variable: str,
         fit_variable: for asimov, the branch to histogram, e.g. "Mbc".
         fit_range: for asimov, [lo, hi] of fit_variable.
         n_bins: for asimov, number of bins of fit_variable.
+        plot_name: optional PNG under plots/ (e.g. "scan_mva_cs.png"): the
+            figure of merit (and S/sqrt(S+B)) vs the threshold, with the best
+            threshold marked, above S and B vs the threshold. Use it as the
+            evidence figure for a scanned cut.
+        x_label: x-axis label of that plot (mathtext allowed); default: the
+            variable name.
     """
     if direction not in (">", "<"):
         return 'error: direction must be ">" or "<"'
@@ -692,6 +699,7 @@ def scan_cut(signal_file: str, background_files: list[str], variable: str,
             + (f"; Asimov fit of {fit_variable or 'one bin'}" if fom == "asimov"
                else "") + ")")
     lines = [head]
+    curve = []   # (threshold, S, B, S/sqrt(S+B), fom, raw S, raw B)
     for thr in thresholds:
         def keep_mask(t, base):
             var = t[variable]
@@ -737,8 +745,55 @@ def scan_cut(signal_file: str, background_files: list[str], variable: str,
                 f" S/sqrt(S+B)={base_fom:.2f}")
         if fom != "s_sqrt_sb":
             line += f" {fom}={val:.3g}"
+        if weighted:
+            line += f" (raw S={s_raw}, raw B={sum(b_raw)})"
         lines.append(line)
+        curve.append((thr, S, B, base_fom, val, s_raw, sum(b_raw)))
+    if plot_name and curve:
+        lines.append(_plot_scan(curve, variable, direction, fom, plot_name,
+                                x_label or variable, weighted))
     return "\n".join(lines)
+
+
+def _plot_scan(curve, variable, direction, fom, plot_name, x_label, weighted) -> str:
+    """Figure of merit vs threshold (top) and S, B vs threshold (bottom)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    out = PLOT_DIR / _safe_name(plot_name, ".png")
+    PLOT_DIR.mkdir(parents=True, exist_ok=True)
+    c = np.array([r[:5] for r in curve], dtype=float)
+    o = np.argsort(c[:, 0])
+    c = c[o]
+    raw_b = np.array([r[6] for r in curve])[o]
+    best = int(np.argmax(c[:, 4]))
+    fig, ax = plt.subplots(2, 1, figsize=(6.4, 6.0), sharex=True,
+                           gridspec_kw={"height_ratios": [1.2, 1]})
+    ax[0].plot(c[:, 0], c[:, 4], "o-", color="#2C3E50", lw=2,
+               label=fom if fom != "s_sqrt_sb" else "S/sqrt(S+B)")
+    if fom != "s_sqrt_sb":
+        ax[0].plot(c[:, 0], c[:, 3], "s--", color="#64748B", lw=1.2, label="S/sqrt(S+B)")
+    ax[0].axvline(c[best, 0], color="#D62728", ls=":", lw=1.5,
+                  label=f"best: {variable} {direction} {c[best, 0]:g}")
+    ax[0].set_ylabel("figure of merit")
+    ax[0].legend(fontsize=8)
+    ax[1].plot(c[:, 0], c[:, 1], "o-", color="#024731", label="S (signal)")
+    ax[1].plot(c[:, 0], c[:, 2], "o-", color="#64748B", label="B (background)")
+    for x, y, n in zip(c[:, 0], c[:, 2], raw_b):
+        if n < 10:
+            ax[1].annotate(f"{n} raw", (x, y), fontsize=7, color="#D62728",
+                           textcoords="offset points", xytext=(0, 5), ha="center")
+    ax[1].set_yscale("log" if (c[:, 1:3] > 0).all() else "linear")
+    ax[1].set_ylabel("expected yield" if weighted else "raw MC count")
+    ax[1].set_xlabel(f"cut value: keep {x_label} {direction} x")
+    ax[1].legend(fontsize=8)
+    for a in ax:
+        a.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    rel = out.relative_to(REPO) if REPO in out.parents else out
+    return f"wrote {rel} (best {fom}: {variable} {direction} {c[best, 0]:g})"
 
 
 def _asimov_sigma_mu(S, B, unc) -> float:
@@ -792,8 +847,14 @@ def train_mva(output_name: str, features: list[str],
 
     The score is then available to every other tool as the pseudo-branch
     mva_<output_name> (0 = background-like, 1 = signal-like): choose the
-    working point with scan_cut (variable="mva_<output_name>"), draw it
-    with plot_stacked, count with query_ntuple, exactly as for any cut.
+    working point (the score cut) with scan_cut (variable="mva_<output_name>",
+    plot_name for the figure-of-merit plot), draw it with plot_stacked,
+    count with query_ntuple, exactly as for any cut. Selection Mode 1
+    (follow the paper): take the score cut whose signal efficiency (or
+    background rejection) matches the paper's quoted MVA working point.
+    Mode 2 (optimize): take the scan_cut optimum of the recipe's figure of
+    merit. Either way, report the signal efficiency and background rejection
+    of the chosen cut next to the paper's.
 
     Method: candidates passing base_selection (signal files: also
     signal_selection) are split per EVENT into a training half and a test

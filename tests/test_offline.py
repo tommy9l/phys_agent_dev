@@ -495,3 +495,24 @@ def test_event_key_separates_experiments():
             assert "pass: 2" in out, out   # one candidate per experiment
         finally:
             tools.DATA_DIR = old
+
+
+def test_scan_cut_plot():
+    """scan_cut writes the figure-of-merit plot and prints raw counts."""
+    import uproot
+    rng = np.random.default_rng(5)
+    with tempfile.TemporaryDirectory() as d:
+        old_data, old_plot = tools.DATA_DIR, tools.PLOT_DIR
+        tools.DATA_DIR, tools.PLOT_DIR = Path(d), Path(d) / "plots"
+        try:
+            for name, mu in (("s", 0.2), ("b", 0.5)):
+                with uproot.recreate(Path(d) / f"{name}.root") as f:
+                    f["ntuple"] = {"x": rng.normal(mu, 0.15, 2000)}
+            out = _call(tools.scan_cut, signal_file="s.root", background_files=["b.root"],
+                        variable="x", thresholds=[0.2, 0.3, 0.4, 0.5], direction="<",
+                        signal_weight=0.1, background_weights=[2.0], fom="syst",
+                        sigma_b=0.1, plot_name="scan_x.png")
+            assert "raw S=" in out and "wrote" in out, out
+            assert (Path(d) / "plots" / "scan_x.png").is_file()
+        finally:
+            tools.DATA_DIR, tools.PLOT_DIR = old_data, old_plot
