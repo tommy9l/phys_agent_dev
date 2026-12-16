@@ -36,7 +36,14 @@ Every recipe fills the same seven fields. Defaults are per recipe.
 4. **Background strategy** — for each background class: modelled by MC
    (which sample), constrained by a control region (which), or not
    modelled (stated as a limitation). Vetoes and continuum suppression
-   belong here.
+   belong here. A published BDT/MVA step is reproduced with `train_mva`
+   (XGBoost, Optuna-tuned) on the published inputs available in the
+   ntuples; its score `mva_<name>` is then cut on like any variable, with
+   the published systematic as a placeholder. Working point (the score cut):
+   Mode 1, the cut that reproduces the paper's quoted signal efficiency or
+   background rejection; Mode 2, the `scan_cut` optimum of the figure of
+   merit (`plot_name` draws it). Report efficiency and rejection next to the
+   paper's either way.
 5. **Extraction** — counting with the formula written out, or a template
    fit (variable, binning, channels, templates, constraints) with its
    validation (closure, Asimov, toys).

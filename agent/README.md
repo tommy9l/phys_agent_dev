@@ -9,7 +9,7 @@ between Plan and Execute.
 
 ```bash
 source scripts/env.sh
-pip install anthropic 'pymupdf>=1.24'   # pymupdf: only for read_paper
+pip install anthropic 'pymupdf>=1.24' xgboost optuna   # pymupdf: read_paper; xgboost + optuna: train_mva
 export ANTHROPIC_API_KEY=...   # or `ant auth login`
 ```
 
@@ -39,7 +39,7 @@ The approval gate between Plan and Execute has two modes
 | File | Role |
 |---|---|
 | `runner.py` | agent loop (Anthropic tool runner), system prompt with the Plan→Execute→Report contract and the analysis policy |
-| `tools.py` | typed tools: references (`read_references`, `read_paper`, `view_figure`, `read_recipe`, `read_selection`), generation (`list_decay_modes`, `generate_mc`, `generate_continuum`, `make_ntuple`), ntuples (`list_branches`, `query_ntuple`, `plot_variable`, `plot_stacked`, `scan_cut`, `fit_templates`), systematics (`apply_systematics`), notes |
+| `tools.py` | typed tools: references (`read_references`, `read_paper`, `view_figure`, `read_recipe`, `read_selection`), generation (`list_decay_modes`, `generate_mc`, `generate_continuum`, `make_ntuple`), ntuples (`list_branches`, `query_ntuple`, `plot_variable`, `plot_stacked`, `scan_cut`, `train_mva`, `fit_templates`), systematics (`apply_systematics`), notes |
 | `__main__.py` | CLI entry point |
 | `paperlite/` | PDF → Markdown converter (PyMuPDF) behind `read_paper`; see `paperlite/README.md` |
 | `../systematics/*.json` | published systematic-uncertainty tables read by `apply_systematics` (e.g. Belle II arXiv:2206.05946 Table I) |
@@ -100,6 +100,15 @@ Design choices worth knowing:
   `mc_evaluable` (MC statistics, cross feed, PDF shape) can be replaced by
   values the agent evaluates itself. Entries marked `placeholder` (the
   published MVA selection) are flagged in the output.
+- Multivariate selection: `train_mva` trains an XGBoost classifier
+  (hyperparameters tuned by Optuna with a 3-fold cross-validation, events
+  split into train/test halves) and saves it in `data/mva/`. Its score is
+  then available to every tool as the pseudo-branch `mva_<name>`, so the
+  working point is chosen with `scan_cut` and drawn with `plot_stacked`
+  like any cut. The report includes the train/test AUC, a KS overtraining
+  check, feature importances, working points with the raw background
+  count behind each, and the score's correlation with Mbc and deltaE.
+  Needs `pip install xgboost optuna`.
 
 ## Student roadmap (hardening the skeleton)
 

@@ -81,7 +81,8 @@ B(B -> K* mu mu) = (1.19 +- 0.31 +0.08/-0.07) x 10^-6,
 B(B -> K* e e) = (1.42 +- 0.48 +- 0.09) x 10^-6,
 B(B -> K* l l) = (1.25 +- 0.30 +0.08/-0.07) x 10^-6. The neutral
 B0 -> K*0(K+ pi-) and charged B+ -> K*+ channels are combined.
-Continuum suppressed with event-shape variables (a BDT in the paper).
+Continuum suppressed with event-shape variables (a BDT in the paper;
+reproduce it with train_mva on the inputs available in the ntuples).
 
 ## Conventions for a publication-grade analysis note
 
