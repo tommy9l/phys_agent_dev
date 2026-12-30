@@ -58,18 +58,22 @@ ma.inputMdstList(filelist = [f"{inputPath}/{rootInputName}"], path = path)
 # TODO: Find best skim, couldn't find a good dedicated skim
 # if not, should create one for future...
 skim_list = {
-    "BtoXll_LFV": ewp.BtoXll_LFV(udstOutput = False), # charged??
-    "BtoXll": ewp.BtoXll(udstOutput = False), #charged??
-    "TDCPV_ccs": tdcpv.TDCPV_ccs(udstOutput = False), #closest, but mass cuts...
-    # [RS] TDCPV_inclusiveJpsi does not exist in release-08-01-10 (only
-    # TDCPV_qqs, TDCPV_ccs, TDCPV_dilepton), so it would crash; removed.
-    # "TDCPV_inclusiveJpsi": tdcpv.TDCPV_inclusiveJpsi(udstOutput = False),
+    # f_EWP_p1 (72000100)
+    "BtoXll": ewp.BtoXll(udstOutput = False),
+    #"BtoXll_LFV": ewp.BtoXll_LFV(udstOutput = False),
+    # f_bhadronic_p2 (74000200)
     "BtoHadTracks": btocharmless.BtoHadTracks(udstOutput = False),
-    "CharmoniumPsi": quarkonium.CharmoniumPsi(udstOutput = False)
+    # not in either dataset: kept only to compare the control modes against
+    #"CharmoniumPsi": quarkonium.CharmoniumPsi(udstOutput = False),
 }
 for key, value in skim_list.items():
-    value(path=path)
-    vm.addAlias(f"skim_{key}", value.flag)
+    #value(path=path) #include when running locally 
+    #vm.addAlias(f"skim_{key}", value.flag)
+    vm.addAlias(f"skim_{key}", f"eventExtraInfo({value.flag})") #for when we do this on grid
+
+
+skim_cut = " or ".join(f"[skim_{key} == 1]" for key in skim_list)
+ma.applyEventCuts(skim_cut, path=path) # only include when running over grid samples
 
 
 
@@ -271,15 +275,17 @@ varlist = b_vars + global_vars + skim_vars + kstll_vars   # [RS] everything that
 # sanity check here:
 vm.printAliases()
 
-outputPath = f"{HOME}/data"
+outputPath = "."#f"{HOME}/data" #change when using locally vs on grid
 # VariablesToNtuple
 ma.variablesToNtuple(
     "B0:sig",
     variables=varlist,                                # [RS] was b_vars only
-    filename=f"{outputPath}/{rootOutputName}",       # [RS] braces were missing
+    #filename=f"{outputPath}/{rootOutputName}",       # [RS] braces were missing
+    filename = rootOutputName,
     treename="ntuple",
     path=path,
 )
 b2.process(path)
 print(b2.statistics)
-sys.exit("completed!")
+#sys.exit("completed!")
+print("completed")

@@ -49,18 +49,20 @@ ma.inputMdstList(filelist = [f"{inputPath}/{rootInputName}"], path = path)
 
 # for when we want to see how our selection does w/ existing skims
 skim_list = {
-    #"feiSL": fei.feiSL(udstOutput = False), 
-    #"feiHadronicB0": fei.feiHadronicB0(udstOutput = False), 
-    #"feiSLB0_RDstar": fei.feiSLB0_RDstar(udstOutput = False),
-    #"feiSLB0": fei.feiSLB0(udstOutput = False),
-    #"feiHadronic_DstEllNu": fei.feiHadronic_DstEllNu,
-    "SLUntagged": semileptonic.SLUntagged(udstOutput = False), 
+    # f_SLME_p1 (71000100)
+    "SLUntagged": semileptonic.SLUntagged(udstOutput = False),
+    #"PRsemileptonicUntagged": semileptonic.PRsemileptonicUntagged(udstOutput = False),
+    #"B0toDstarl_Kpi_Kpipi0_Kpipipi": semileptonic.B0toDstarl_Kpi_Kpipi0_Kpipipi(udstOutput = False),  # verify module
+    "BtoDl_and_ROE_e_or_mu_or_lowmult": semileptonic.BtoDl_and_ROE_e_or_mu_or_lowmult(udstOutput = False),  # verify module
 }
 for key, value in skim_list.items():
-    value(path=path)
-    vm.addAlias(f"skim_{key}", value.flag)
+    #value(path=path) #include when running locally 
+    #vm.addAlias(f"skim_{key}", value.flag)
+    vm.addAlias(f"skim_{key}", f"eventExtraInfo({value.flag})") #for when we do this on grid
 
 
+skim_cut = " or ".join(f"[skim_{key} == 1]" for key in skim_list)
+ma.applyEventCuts(skim_cut, path=path) # only include when running over grid samples
 
 # b2help track recommendations 
 list_track_cuts = [
@@ -345,12 +347,13 @@ b_vars += list(nu_aliases)
 # sanity check here: 
 vm.printAliases()
 
-outputPath = f"{HOME}/data"
+outputPath = "."#f"{HOME}/data" # change when working locally vs on the grid
 # VariablesToNtuple
 ma.variablesToNtuple(
     "B0:sig",
     variables=b_vars ,
-    filename=f"{outputPath}/{rootOutputName}",
+    #filename=f"{outputPath}/{rootOutputName}",       # [RS] braces were missing
+    filename = rootOutputName,
     treename="ntuple",
     path=path,
 )
